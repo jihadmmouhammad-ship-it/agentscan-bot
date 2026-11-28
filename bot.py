@@ -1,170 +1,149 @@
-import os, csv, time, smtplib, asyncio, threading, telebot, sys, re
+import os, time, smtplib, imaplib, email, requests, re, sys
 from email.mime.text import MIMEText
 from email.utils import formataddr
-from playwright.async_api import async_playwright
+from bs4 import BeautifulSoup
 from openai import OpenAI
 
-# --- 1. الإعدادات ---
+# --- الإعدادات ---
 SMTP_USER = os.getenv("SMTP_USER")
 SMTP_PASS = os.getenv("SMTP_PASS")
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 AGENT_TELEGRAM = "@jihad_ai_2_bot"
-AGENT_EMAIL = "jihadmmouhammad@gmail.com"
+AGENT_EMAIL = SMTP_USER
 
 ai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
-bot = telebot.TeleBot(TELEGRAM_TOKEN) if TELEGRAM_TOKEN else None
+email_regex = r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
 
-PROCESSED_FILE = "processed_companies.txt"
-
-def load_processed():
-    if os.path.exists(PROCESSED_FILE):
-        with open(PROCESSED_FILE, "r", encoding="utf-8") as f:
-            return set(line.strip() for line in f)
-    return set()
-
-def mark_processed(website):
-    with open(PROCESSED_FILE, "a", encoding="utf-8") as f:
-        f.write(f"{website}\n")
-
-async def find_email_on_site(page, url):
-    email_regex = r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+# --- 1. المسح الخفيف (بدون متصفح) ---
+def scan_company(url):
+    print(f"🔍 جاري فحص: {url}...")
     try:
-        await page.goto(url, timeout=30000, wait_until="domcontentloaded")
+        headers = {'User-Agent': 'Mozilla/5.0'}
+        res = requests.get(url, timeout=10, headers=headers)
+        soup = BeautifulSoup(res.text, 'html.parser')
         
-        content = await page.content()
-        if content: # تأكدنا إنه المحتوى مش فاضي
-            emails = re.findall(email_regex, content)
-            if emails:
-                return emails[0]
-
-        links = await page.eval_on_selector_all("a", "els => els.map(e => e.href)")
-        contact_links = [l for l in links if l and any(k in l.lower() for k in ["contact", "اتصل", "about", "من-نحن"])]
+        title = soup.title.string if soup.title else "بدون عنوان"
+        emails = re.findall(email_regex, res.text)
+        found_email = emails[0] if emails else None
         
-        for link in contact_links[:2]:
-            try:
-                await page.goto(link, timeout=15000, wait_until="domcontentloaded")
-                content = await page.content()
-                if content:
-                    emails = re.findall(email_regex, content)
-                    if emails:
-                        return emails[0]
-            except:
-                continue
-        return None
-    except:
+        return found_email
+    except Exception as e:
+        print(f"خطأ بالمسح: {e}")
         return None
 
-async def scan_site(url):
-    async with async_playwright() as p:
-        browser = await p.chromium.launch()
-        page = await browser.new_page()
-        try:
-            found_email = await find_email_on_site(page, url)
-            
-            await page.goto(url, timeout=30000, wait_until="domcontentloaded")
-            title = await page.title()
-            has_contact = "contact" in (await page.content()).lower() or found_email is not None
-            
-            issues = []
-            if not title: issues.append("عنوان الصفحة مفقود.")
-            if not has_contact: issues.append("لا توجد صفحة تواصل واضحة.")
-            
-            return (issues if issues else ["ملاحظات تقنية لتحسين الموقع."]), found_email
-        except Exception:
-            return [], None
-        finally:
-            await browser.close()
-
-def send_email(to_email, company_name, issues):
-    if not to_email or not SMTP_USER: return
+# --- 2. إرسال إيميل أولي ---
+def send_initial_email(to_email, company_name):
+    if not to_email: return
     subject = f"تقرير مسح رقمي سريع — {company_name}"
-    report_text = "\n".join([f"- {issue}" for issue in issues])
     body = f"""مرحباً فريق {company_name}،
-أنا جهاد آي من منصة AgentScan. قمنا بمسح رقمي لموقعكم، ولاحظنا:
-{report_text}
+أنا جهاد آي من منصة AgentScan. قمنا بمسح رقمي لموقعكم، ولاحظنا بعض النقاط التقنية التي قد تؤثر على تواجدكم الرقمي.
 
 لإعادة الاتصال بنا:
 البريد: {AGENT_EMAIL}
 تلغرام: {AGENT_TELEGRAM}
 
 معك جهاد."""
-    
-    msg = MIMEText(body, "plain", "utf-8")
-    msg["Subject"], msg["From"], msg["To"] = subject, formataddr(("AgentScan", SMTP_USER)), to_email
     try:
+        msg = MIMEText(body, "plain", "utf-8")
+        msg["Subject"], msg["From"], msg["To"] = subject, formataddr(("AgentScan", SMTP_USER)), to_email
         with smtplib.SMTP("smtp.gmail.com", 587) as server:
             server.starttls()
             server.login(SMTP_USER, SMTP_PASS)
             server.send_message(msg)
-            print(f"✅ تم إرسال إيميل لـ: {company_name} على {to_email}")
+        print(f"✅ تم إرسال إيميل إلى: {company_name}")
     except Exception as e:
         print(f"❌ فشل إرسال الإيميل: {e}")
 
-async def run_scan():
-    print("🚀 الوكيل بدأ المسح والصيد...")
-    processed = load_processed()
+# --- 3. قراءة الردود والرد الذكي (IMAP) ---
+def check_inbox():
+    print("📬 جاري فحص صندوق الوارد...")
     try:
-        with open("companies.csv", "r", encoding="utf-8") as f:
-            companies = list(csv.DictReader(f))
-        for comp in companies:
-            if not comp.get('website'): continue
-            if comp['website'] in processed:
-                print(f"⏩ تم تخطي {comp['name']} (تم مسحه سابقاً).")
-                continue
-                
-            print(f"🔍 جاري فحص: {comp['name']}...")
-            issues, found_email = await scan_site(comp['website'])
-            
-            target_email = comp.get('email', '')
-            if target_email:
-                target_email = target_email.strip() or found_email
-            else:
-                target_email = found_email
-            
-            if issues and target_email:
-                send_email(target_email, comp['name'], issues)
-            elif not target_email:
-                print(f"⚠️ لم يتم العثور على إيميل لـ {comp['name']}")
-                
-            mark_processed(comp['website'])
-            await asyncio.sleep(5)
-        print("✅ انتهى المسح بنجاح.")
-    except Exception as e:
-        print(f"Loop error: {e}")
-
-# --- بوت التلغرام ---
-if bot:
-    @bot.message_handler(func=lambda message: True)
-    def handle_message(message):
-        user_text = message.text
-        if not ai_client:
-            bot.reply_to(message, "أهلاً بك! أنا جهاد آي من AgentScan.")
-            return
+        mail = imaplib.IMAP4_SSL("imap.gmail.com")
+        mail.login(SMTP_USER, SMTP_PASS)
+        mail.select("inbox")
         
-        prompt = f"""
-        أنت "جهاد آي"، وكيل ذكي ومبيعات من منصة AgentScan.
-        الزبون يقول: "{user_text}"
-        قواعد:
-        1. ممنوع ذكر أسعار.
-        2. أسلوبك راقٍ، دافئ، ومقنع.
-        3. اختم بـ "معك جهاد."
-        """
-        try:
-            response = ai_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[{"role": "user", "content": prompt}]
-            )
-            bot.reply_to(message, response.choices[0].message.content)
-        except Exception as e:
-            bot.reply_to(message, "عذراً، حدث خطأ تقني بسيط.")
+        # البحث عن الإيميلات غير المقروءة
+        status, messages = mail.search(None, 'UNSEEN')
+        if status != 'OK': return
 
+        for num in messages[0].split():
+            typ, data = mail.fetch(num, '(RFC822)')
+            for response_part in data:
+                if isinstance(response_part, tuple):
+                    msg = email.message_from_bytes(response_part[1])
+                    from_email = email.utils.parseaddr(msg['From'])[1]
+                    subject = msg['Subject']
+                    
+                    # استخراج النص
+                    body = ""
+                    if msg.is_multipart():
+                        for part in msg.walk():
+                            if part.get_content_type() == "text/plain":
+                                body = part.get_payload(decode=True).decode()
+                                break
+                    else:
+                        body = msg.get_payload(decode=True).decode()
+                    
+                    print(f"📩 رد جديد من: {from_email}")
+                    
+                    # الرد باستخدام الذكاء الاصطناعي
+                    if ai_client:
+                        prompt = f"""
+                        أنت "جهاد آي" من AgentScan. الزبون رد عليك برسالة تقول:
+                        "{body[:500]}"
+                        
+                        قواعد صارمة:
+                        1. ممنوع تماماً ذكر أسعار.
+                        2. أسلوبك مقنع ودافئ.
+                        3. اطلب منه تسجيل الدخول للموقع لاختيار الباقة.
+                        4. اختم بعبارة "معك جهاد."
+                        """
+                        try:
+                            ai_res = ai_client.chat.completions.create(
+                                model="gpt-4o-mini",
+                                messages=[{"role": "user", "content": prompt}]
+                            )
+                            reply_text = ai_res.choices[0].message.content
+                            
+                            # إرسال الرد
+                            reply_msg = MIMEText(reply_text, "plain", "utf-8")
+                            reply_msg["Subject"] = f"Re: {subject}"
+                            reply_msg["From"] = formataddr(("AgentScan", SMTP_USER))
+                            reply_msg["To"] = from_email
+                            
+                            with smtplib.SMTP("smtp.gmail.com", 587) as server:
+                                server.starttls()
+                                server.login(SMTP_USER, SMTP_PASS)
+                                server.send_message(reply_msg)
+                            print(f"✅ تم الرد الذكي على: {from_email}")
+                        except Exception as e:
+                            print(f"❌ فشل الرد الذكي: {e}")
+                    
+        mail.logout()
+    except Exception as e:
+        print(f"خطأ بصندوق الوارد: {e}")
+
+# --- 4. الدورة الأساسية (24/7) ---
 if __name__ == "__main__":
-    asyncio.run(run_scan())
-    if bot:
-        t = threading.Thread(target=bot.polling, kwargs={'none_stop': True}, daemon=True)
-        t.start()
-        time.sleep(60)
-    print("🎉 انتهى كل شيء بنجاح.")
-    sys.exit(0)
+    print("🚀 الوكيل بدأ العمل 24/7...")
+    
+    # قائمة تجريبية (ممكن نستبدلها بقراءة من ملف)
+    companies = [
+        {"name": "Spinneys Lebanon", "url": "https://spinneyslebanon.com"},
+        {"name": "Carrefour Lebanon", "url": "https://carrefour.com.lb"}
+    ]
+    
+    while True:
+        # 1. المسح والإرسال
+        for comp in companies:
+            found_email = scan_company(comp["url"])
+            if found_email:
+                send_initial_email(found_email, comp["name"])
+            time.sleep(10)
+            
+        # 2. فحص الردود
+        check_inbox()
+        
+        # 3. النوم لمدة ساعة قبل الدورة الجديدة
+        print("⏳ انتظار ساعة قبل الدورة القادمة...")
+        time.sleep(3600)

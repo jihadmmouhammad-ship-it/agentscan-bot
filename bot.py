@@ -149,7 +149,8 @@ def outreach(state, deadline):
 if __name__ == "__main__":
     if os.path.exists("PAUSE"):
         sys.exit("⏸️ الوكيل متوقف (ملف PAUSE موجود).")
-    for var in ("SMTP_USER", "SMTP_PASS", "OPENAI_API_KEY"):
+    # هنا تم التعديل: استبدلنا OPENAI بـ GEMINI
+    for var in ("SMTP_USER", "SMTP_PASS", "GEMINI_API_KEY"):
         if not os.getenv(var):
             sys.exit(f"المتغير {var} غير مضبوط")
 

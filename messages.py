@@ -6,11 +6,16 @@ import os
 
 from openai import OpenAI
 
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY") or ""
+OPENAI_KEY = os.environ.get("OPENAI_API_KEY") or ""
+# مفاتيح Google تبدأ بـ AQ. أو AIza: إن وُضعت بالخطأ في OPENAI_API_KEY نستخدمها مع Gemini
+if not GEMINI_KEY and OPENAI_KEY.startswith(("AQ.", "AIza")):
+    GEMINI_KEY = OPENAI_KEY
 USE_GEMINI = bool(GEMINI_KEY)
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 MODEL = (os.environ.get("GEMINI_MODEL", "gemini-3.8-flash") if USE_GEMINI
          else os.environ.get("OPENAI_MODEL", "gpt-4o-mini"))
+print(f"🤖 مزود الذكاء الاصطناعي: {'Gemini' if USE_GEMINI else 'OpenAI'} / {MODEL}")
 TELEGRAM = "@jihad_ai_2_bot"
 PLATFORM_URL = os.environ.get("PLATFORM_URL", "")
 PLATFORM_LINE = f" عبر الرابط {PLATFORM_URL}" if PLATFORM_URL else ""
@@ -26,7 +31,7 @@ def _ai():
         if USE_GEMINI:
             _client = OpenAI(api_key=GEMINI_KEY, base_url=GEMINI_BASE_URL)
         else:
-            _client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+            _client = OpenAI(api_key=OPENAI_KEY)
     return _client
 
 

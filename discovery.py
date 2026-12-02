@@ -4,13 +4,17 @@ discovery.py — اكتشاف الأنشطة تلقائيًا من OpenStreetMap
 """
 import random
 import re
+import time
 from urllib.parse import urlparse
 
 import requests
 
+# أضفنا سيرفرات احتياطية جديدة
 OVERPASS_URLS = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
 ]
 SOCIAL = ("facebook.com", "instagram.com", "wa.me", "linktr.ee", "tiktok.com",
           "twitter.com", "x.com", "youtube.com", "google.com", "goo.gl", "linkedin.com")
@@ -38,15 +42,22 @@ def discover(area_name="Beirut", area_iso=""):
     data = None
     for url in OVERPASS_URLS:
         try:
+            print(f"⏳ محاولة الاتصال بـ: {url}")
+            # قللنا وقت الانتظار لـ 60 ثانية بدل 120 عشان ما يعلق
             r = requests.post(url, data={"data": query},
-                              headers={"User-Agent": "AgentScan/1.0"}, timeout=120)
+                              headers={"User-Agent": "AgentScan/1.0"}, timeout=60)
             if r.status_code == 200:
                 data = r.json()
+                print("✅ تم جلب البيانات بنجاح!")
                 break
             print(f"Overpass {url} -> {r.status_code}")
         except Exception as e:
             print(f"Overpass {url} فشل: {e}")
+        
+        time.sleep(2) # ننتظر ثانيتين قبل تجربة السيرفر التالي
+    
     if not data:
+        print("❌ كل السيرفرات فشلت في الاستجابة.")
         return []
 
     found, seen = [], set()

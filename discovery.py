@@ -33,7 +33,10 @@ TYPES = [
     ("shop", "bakery"), ("shop", "pastry"), ("shop", "supermarket"), ("shop", "convenience"),
 ]
 SOCIAL = ("facebook.com", "instagram.com", "wa.me", "linktr.ee", "tiktok.com",
-          "twitter.com", "x.com", "youtube.com", "google.com", "goo.gl", "linkedin.com")
+          "twitter.com", "x.com", "youtube.com", "google.com", "goo.gl", "linkedin.com",
+          "zomato.com", "tripadvisor.", "talabat.com", "ubereats.com", "deliveroo.",
+          "yelp.com", "foursquare.com", "booking.com", "wikipedia.org", "wikidata.org",
+          "menulog.", "opentable.", "glovoapp.com", "toters.com")
 EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
 HEADERS = {"User-Agent": "AgentScan/1.0 (contact via GitHub)"}
 
@@ -80,6 +83,11 @@ def _fetch(query, deadline):
     return None
 
 
+def _blocked(url):
+    host = urlparse(url).netloc.lower()
+    return (not host) or any(s in host for s in SOCIAL)
+
+
 def _to_business(tags):
     if tags.get("brand") or tags.get("brand:wikidata"):
         return None  # سلاسل كبرى
@@ -88,8 +96,7 @@ def _to_business(tags):
         return None
     if not site.startswith("http"):
         site = "https://" + site
-    host = urlparse(site).netloc.lower()
-    if not host or any(s in host for s in SOCIAL):
+    if _blocked(site):
         return None
     name = tags.get("name:ar") or tags.get("name") or tags.get("name:en")
     if not name:
@@ -139,6 +146,7 @@ def discover(area_name="Beirut", area_iso=""):
     area_key = area_iso or area_name
 
     items = _load_cache(area_key, allow_stale=False)
+    items = [i for i in (items or []) if not _blocked(i["url"])]
     if items:
         print(f"📦 استخدام النتائج المحفوظة ({len(items)} نشاط)")
         random.shuffle(items)

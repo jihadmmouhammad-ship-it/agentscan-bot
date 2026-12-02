@@ -34,7 +34,7 @@ def _contact_page_email(soup, base):
             link = urljoin(base, a["href"])
             if link.startswith("http") and link != base:
                 try:
-                    r = requests.get(link, timeout=10, headers=HEADERS)
+                    r = requests.get(link, timeout=(6, 10), headers=HEADERS)
                     return extract_email(BeautifulSoup(r.text, "html.parser"), r.text)
                 except Exception:
                     return None
@@ -46,7 +46,7 @@ def scan(url, hint_email=""):
     print(f"🔍 فحص: {url}")
     try:
         start = time.time()
-        res = requests.get(url, timeout=15, headers=HEADERS)
+        res = requests.get(url, timeout=(6, 15), headers=HEADERS)
         elapsed = time.time() - start
         res.raise_for_status()
     except Exception as e:

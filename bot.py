@@ -149,10 +149,11 @@ def outreach(state, deadline):
 if __name__ == "__main__":
     if os.path.exists("PAUSE"):
         sys.exit("⏸️ الوكيل متوقف (ملف PAUSE موجود).")
-    # هنا تم التعديل: استبدلنا OPENAI بـ GEMINI
-    for var in ("SMTP_USER", "SMTP_PASS", "GEMINI_API_KEY"):
+    for var in ("SMTP_USER", "SMTP_PASS"):
         if not os.getenv(var):
             sys.exit(f"المتغير {var} غير مضبوط")
+    if not (os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")):
+        sys.exit("لا يوجد مفتاح ذكاء اصطناعي: اضبط GEMINI_API_KEY أو OPENAI_API_KEY")
 
     print("🚀 وضع الإرسال الفعلي" if SEND_EMAILS else "📝 وضع المسودات: لن يُرسل أي بريد")
     deadline = time.time() + BUDGET_SEC

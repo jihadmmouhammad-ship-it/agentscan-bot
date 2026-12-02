@@ -6,7 +6,11 @@ import os
 
 from openai import OpenAI
 
-MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+USE_GEMINI = bool(GEMINI_KEY)
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+MODEL = (os.environ.get("GEMINI_MODEL", "gemini-3.8-flash") if USE_GEMINI
+         else os.environ.get("OPENAI_MODEL", "gpt-4o-mini"))
 TELEGRAM = "@jihad_ai_2_bot"
 PLATFORM_URL = os.environ.get("PLATFORM_URL", "")
 PLATFORM_LINE = f" عبر الرابط {PLATFORM_URL}" if PLATFORM_URL else ""
@@ -16,10 +20,23 @@ _client = None
 
 
 def _ai():
+    """Gemini إن وُجد GEMINI_API_KEY، وإلا OpenAI."""
     global _client
     if _client is None:
-        _client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+        if USE_GEMINI:
+            _client = OpenAI(api_key=GEMINI_KEY, base_url=GEMINI_BASE_URL)
+        else:
+            _client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
     return _client
+
+
+def _parse_json(text):
+    """يستخرج JSON حتى لو أحاطه النموذج بعلامات ```."""
+    text = (text or "").strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError("لا يوجد JSON في الرد")
+    return json.loads(text[start:end + 1])
 
 
 FIRST_SYSTEM = f"""
@@ -72,14 +89,13 @@ def generate_first_message(business, issues):
         try:
             res = _ai().chat.completions.create(
                 model=MODEL, temperature=0.7,
-                response_format={"type": "json_object"},
                 messages=[
                     {"role": "system", "content": FIRST_SYSTEM},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
                 ],
                 timeout=60,
             )
-            data = json.loads(res.choices[0].message.content)
+            data = _parse_json(res.choices[0].message.content)
             subject = str(data.get("subject", "")).strip().replace("**", "")
             body = str(data.get("body", "")).strip().replace("**", "")
         except Exception as e:

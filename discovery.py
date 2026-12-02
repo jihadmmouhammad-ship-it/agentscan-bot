@@ -1,11 +1,13 @@
 """
 discovery.py — اكتشاف الأنشطة تلقائيًا من OpenStreetMap (مجاني وبدون مفتاح).
 
-لتفادي ازدحام خوادم Overpass:
-- استعلام صغير لكل نوع نشاط بدل استعلام واحد ضخم.
-- أربعة خوادم احتياطية.
-- النتائج تُحفظ في candidates.json وتُستخدم 14 يومًا، فلا نكرر الطلب كل تشغيل.
-- إن فشل كل شيء: يستخدم النسخة القديمة، ثم companies.csv (اختياري).
+مصمم لخوادم Overpass المزدحمة:
+- استعلام صغير لكل نوع نشاط، ضمن مربع جغرافي (أخف بكثير من البحث بالاسم).
+- التقدم يُحفظ في candidates.json: كل تشغيل يكمل الأنواع الناقصة فقط،
+  فحتى لو فشلت الخوادم اليوم يكتمل العمل خلال عدة تشغيلات.
+- الأنشطة المجمّعة تُستخدم فورًا ولو كان الجمع جزئيًا.
+- بعد اكتمال كل الأنواع يُعاد التحديث كل 14 يومًا.
+- احتياطي أخير: ملف companies.csv (اختياري).
 """
 import csv
 import json
@@ -25,8 +27,8 @@ OVERPASS_URLS = [
 ]
 CACHE_FILE = "candidates.json"
 CSV_FILE = "companies.csv"          # اختياري: name,url,type
-CACHE_DAYS = 14
-DISCOVERY_BUDGET_SEC = 180
+REFRESH_DAYS = 14
+DISCOVERY_BUDGET_SEC = 240
 
 TYPES = [
     ("amenity", "restaurant"), ("amenity", "cafe"), ("amenity", "fast_food"),
@@ -38,29 +40,55 @@ SOCIAL = ("facebook.com", "instagram.com", "wa.me", "linktr.ee", "tiktok.com",
           "yelp.com", "foursquare.com", "booking.com", "wikipedia.org", "wikidata.org",
           "menulog.", "opentable.", "glovoapp.com", "toters.com")
 EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
-HEADERS = {"User-Agent": "AgentScan/1.0 (contact via GitHub)"}
+HEADERS = {"User-Agent": "AgentScan/1.0 (github.com agentscan-bot)"}
+
+_fails = {}
+_last_good = None
 
 
+# ---------- النطاق الجغرافي ----------
 def _area_clause(area_name, area_iso):
     if area_iso:
         return f'area["ISO3166-1"="{area_iso}"][admin_level=2]->.a;'
     return f'area["name:en"="{area_name.replace(chr(34), "")}"]->.a;'
 
 
-def _query(area, key, value):
-    return f"""[out:json][timeout:40];
-{area}
+def _bbox_for(area_name, area_iso, cache):
+    """مربع جغرافي 'جنوب,غرب,شمال,شرق'. يعيد None لاستخدام البحث بالمنطقة."""
+    env = os.getenv("AREA_BBOX", "").strip()
+    if env:
+        return env
+    if area_iso:
+        return None
+    if cache.get("bbox"):
+        return cache["bbox"]
+    try:
+        r = requests.get("https://nominatim.openstreetmap.org/search",
+                         params={"q": area_name, "format": "jsonv2", "limit": 1},
+                         headers=HEADERS, timeout=20)
+        data = r.json()
+        if data:
+            s, n, w, e = data[0]["boundingbox"]
+            cache["bbox"] = f"{s},{w},{n},{e}"
+            print(f"📍 المربع الجغرافي لـ {area_name}: {cache['bbox']}")
+            return cache["bbox"]
+    except Exception as e:
+        print(f"   تعذر تحديد الموقع الجغرافي: {type(e).__name__}")
+    return None
+
+
+def _query(key, value, bbox, area):
+    head, flt = ("", f"({bbox})") if bbox else (area, "(area.a)")
+    return f"""[out:json][timeout:25];
+{head}
 (
-  nwr["{key}"="{value}"]["website"](area.a);
-  nwr["{key}"="{value}"]["contact:website"](area.a);
+  nwr["{key}"="{value}"]["website"]{flt};
+  nwr["{key}"="{value}"]["contact:website"]{flt};
 );
 out tags 300;"""
 
 
-_fails = {}      # عدد إخفاقات كل خادم في هذا التشغيل
-_last_good = None
-
-
+# ---------- الجلب ----------
 def _fetch(query, deadline):
     """يجرب الخوادم (الناجح أولًا، ويتخطى ما فشل مرتين). يعيد العناصر أو None."""
     global _last_good
@@ -72,7 +100,7 @@ def _fetch(query, deadline):
             continue
         host = urlparse(url).netloc
         try:
-            r = requests.post(url, data={"data": query}, headers=HEADERS, timeout=(10, 50))
+            r = requests.post(url, data={"data": query}, headers=HEADERS, timeout=(10, 35))
             if r.status_code == 200:
                 _last_good = url
                 return r.json().get("elements", [])
@@ -110,27 +138,26 @@ def _to_business(tags):
     }
 
 
-# ---------- الذاكرة المؤقتة ----------
-def _load_cache(area_key, allow_stale):
-    if not os.path.exists(CACHE_FILE):
-        return None
-    try:
-        with open(CACHE_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return None
-    if data.get("area") != area_key or not data.get("items"):
-        return None
-    age_days = (time.time() - data.get("time", 0)) / 86400
-    if age_days > CACHE_DAYS and not allow_stale:
-        return None
-    return data["items"]
+# ---------- الذاكرة المحفوظة ----------
+def _load_cache(area_key):
+    data = {}
+    if os.path.exists(CACHE_FILE):
+        try:
+            with open(CACHE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    if data.get("area") != area_key:
+        data = {"area": area_key}
+    data.setdefault("items", [])
+    data.setdefault("types_done", [])
+    data.setdefault("complete_time", 0)
+    return data
 
 
-def _save_cache(area_key, items):
+def _save_cache(cache):
     with open(CACHE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"area": area_key, "time": time.time(), "items": items},
-                  f, ensure_ascii=False)
+        json.dump(cache, f, ensure_ascii=False)
 
 
 def _from_csv():
@@ -144,43 +171,50 @@ def _from_csv():
 # ---------- الواجهة ----------
 def discover(area_name="Beirut", area_iso=""):
     area_key = area_iso or area_name
+    cache = _load_cache(area_key)
+    labels = [f"{k}={v}" for k, v in TYPES]
 
-    items = _load_cache(area_key, allow_stale=False)
-    items = [i for i in (items or []) if not _blocked(i["url"])]
-    if items:
+    # بعد اكتمال الجمع وانتهاء المدة نعيد التحديث
+    complete = all(l in cache["types_done"] for l in labels)
+    if complete and cache["complete_time"] and \
+            (time.time() - cache["complete_time"]) / 86400 > REFRESH_DAYS:
+        cache["types_done"], cache["complete_time"] = [], 0
+
+    pending = [(k, v) for k, v in TYPES if f"{k}={v}" not in cache["types_done"]]
+    items = [i for i in cache["items"] if not _blocked(i["url"])]
+    seen = {i["url"] for i in items}
+
+    if pending:
+        print(f"🌍 جلب الأنشطة من OpenStreetMap ({len(pending)} نوع متبقٍ)...")
+        bbox = _bbox_for(area_name, area_iso, cache)
+        area = _area_clause(area_name, area_iso)
+        deadline = time.time() + DISCOVERY_BUDGET_SEC
+        random.shuffle(pending)
+        for key, value in pending:
+            if time.time() > deadline:
+                print("انتهت مهلة الاكتشاف، سنكمل في التشغيل القادم.")
+                break
+            print(f"⏳ {key}={value}")
+            elements = _fetch(_query(key, value, bbox, area), deadline)
+            if elements is None:
+                continue
+            for el in elements:
+                biz = _to_business(el.get("tags", {}))
+                if biz and biz["url"] not in seen:
+                    seen.add(biz["url"])
+                    items.append(biz)
+            cache["types_done"].append(f"{key}={value}")
+            time.sleep(2)
+        if all(l in cache["types_done"] for l in labels) and not cache["complete_time"]:
+            cache["complete_time"] = time.time()
+        cache["items"] = items
+        _save_cache(cache)
+        print(f"💾 المحفوظ الآن: {len(items)} نشاط ({len(cache['types_done'])}/{len(TYPES)} أنواع)")
+    else:
         print(f"📦 استخدام النتائج المحفوظة ({len(items)} نشاط)")
-        random.shuffle(items)
-        return items
 
-    print("🌍 جلب الأنشطة من OpenStreetMap...")
-    area = _area_clause(area_name, area_iso)
-    deadline = time.time() + DISCOVERY_BUDGET_SEC
-    found, seen = [], set()
-
-    types = TYPES[:]
-    random.shuffle(types)
-    for key, value in types:
-        if time.time() > deadline:
-            print("انتهت مهلة الاكتشاف.")
-            break
-        print(f"⏳ {key}={value}")
-        elements = _fetch(_query(area, key, value), deadline)
-        if elements is None:
-            continue
-        for el in elements:
-            biz = _to_business(el.get("tags", {}))
-            if biz and biz["url"] not in seen:
-                seen.add(biz["url"])
-                found.append(biz)
-        time.sleep(2)
-
-    if found:
-        _save_cache(area_key, found)
-        print(f"✅ حُفظ {len(found)} نشاط")
-        random.shuffle(found)
-        return found
-
-    print("❌ كل الخوادم فشلت. أجرّب النسخة القديمة ثم الملف اليدوي.")
-    items = _load_cache(area_key, allow_stale=True) or _from_csv()
+    if not items:
+        print("❌ لا نتائج. أجرّب الملف اليدوي companies.csv")
+        items = _from_csv()
     random.shuffle(items)
     return items

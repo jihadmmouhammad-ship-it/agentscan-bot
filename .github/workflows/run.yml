@@ -1,4 +1,3 @@
-
 name: AgentScan Bot Runner
 
 on:
@@ -42,9 +41,9 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PLATFORM_URL: 'https://agent-sitelb.onrender.com'
           AREA_NAME: 'Beirut'      # غيّره إلى مدينتك بالإنجليزية
-          SEND_EMAILS: '0'         # 0 = مسودات فقط، 1 = إرسال فعلي
+          SEND_EMAILS: ${{ vars.SEND_EMAILS || '0' }}         # 0 = مسودات فقط، 1 = إرسال فعلي
           MAX_NEW_PER_RUN: '5'
-          DAILY_CAP: '15'
+          DAILY_CAP: '5'
           PYTHONUNBUFFERED: '1'
         run: python bot.py
 

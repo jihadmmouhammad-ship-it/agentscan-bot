@@ -2,15 +2,19 @@
 scanner.py — فحص الموقع وقياس المشاكل الفعلية (بدون متصفح).
 لا يذكر إلا ما قاسه فعلًا.
 """
+import os
 import re
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (AgentScan)"}
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+FREE_MAIL = ("gmail.com", "hotmail.com", "yahoo.com", "outlook.com", "live.com",
+             "icloud.com", "protonmail.com", "msn.com")
+STRICT_EMAIL_DOMAIN = os.getenv("STRICT_EMAIL_DOMAIN", "1") == "1"
 BAD_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".css", ".js")
 
 
@@ -39,6 +43,32 @@ def _contact_page_email(soup, base):
                 except Exception:
                     return None
     return None
+
+
+def detect_lang(text, fallback="ar"):
+    """'ar' إذا كان معظم الحروف عربية، وإلا 'en'."""
+    letters = [c for c in text if c.isalpha()]
+    if len(letters) < 40:
+        return fallback
+    ar = sum(1 for c in letters if "\u0600" <= c <= "\u06FF")
+    return "ar" if ar / len(letters) >= 0.3 else "en"
+
+
+def page_lang(soup):
+    html_tag = soup.find("html")
+    attr = ((html_tag.get("lang") if html_tag else "") or "").lower()
+    fallback = "ar" if attr.startswith("ar") else "en"   # الوسم وحده قد يكون خاطئًا، فالمحتوى أولًا
+    return detect_lang(soup.get_text(" ", strip=True)[:4000], fallback)
+
+
+def same_org(email_addr, site_url):
+    """هل البريد يخص نفس نطاق الموقع (أو بريد مجاني عام)؟ يمنع مراسلة وكالة التصميم بالخطأ."""
+    ed = email_addr.split("@")[-1].lower()
+    sd = urlparse(site_url).netloc.lower().split(":")[0]
+    sd = sd[4:] if sd.startswith("www.") else sd
+    if ed in FREE_MAIL:
+        return True
+    return ed == sd or ed.endswith("." + sd) or sd.endswith("." + ed)
 
 
 def scan(url, hint_email=""):
@@ -77,5 +107,11 @@ def scan(url, hint_email=""):
         issues.append({"title": "صور بدون نص بديل",
                        "detail": f"{len(no_alt)} صور بلا وصف، وهذا يضعف الظهور في البحث"})
 
-    email_addr = hint_email or extract_email(soup, html) or _contact_page_email(soup, res.url)
-    return {"email": email_addr, "issues": issues}
+    if hint_email:
+        email_addr = hint_email          # بريد موثّق في OpenStreetMap
+    else:
+        email_addr = extract_email(soup, html) or _contact_page_email(soup, res.url)
+        if email_addr and STRICT_EMAIL_DOMAIN and not same_org(email_addr, res.url):
+            print(f"   بريد من نطاق مختلف ({email_addr})، تخطّي")
+            email_addr = None
+    return {"email": email_addr, "issues": issues, "lang": page_lang(soup)}

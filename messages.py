@@ -3,6 +3,7 @@ messages.py — الرسالة الأولى والردود بالذكاء الا
 """
 import json
 import os
+import time
 
 from openai import OpenAI
 
@@ -13,9 +14,18 @@ if not GEMINI_KEY and OPENAI_KEY.startswith(("AQ.", "AIza")):
     GEMINI_KEY = OPENAI_KEY
 USE_GEMINI = bool(GEMINI_KEY)
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-MODEL = (os.environ.get("GEMINI_MODEL", "gemini-3.8-flash") if USE_GEMINI
-         else os.environ.get("OPENAI_MODEL", "gpt-4o-mini"))
-print(f"🤖 مزود الذكاء الاصطناعي: {'Gemini' if USE_GEMINI else 'OpenAI'} / {MODEL}")
+# نماذج Gemini بالترتيب: الأخف أولًا، فالنماذج الكبيرة لها حدود مجانية ضيقة وتزدحم كثيرًا
+DEFAULT_GEMINI_MODELS = "gemini-3.5-flash-lite,gemini-2.5-flash-lite,gemini-2.5-flash,gemini-3.8-flash"
+if USE_GEMINI:
+    MODELS = [m.strip() for m in
+              (os.environ.get("GEMINI_MODELS") or DEFAULT_GEMINI_MODELS).split(",") if m.strip()]
+else:
+    MODELS = [os.environ.get("OPENAI_MODEL", "gpt-4o-mini")]
+MODEL = MODELS[0]
+AI_GAP_SEC = float(os.environ.get("AI_GAP_SEC", "6"))   # فاصل بين الطلبات لتفادي حد الدقيقة
+LAST_ERROR = False                                       # هل فشلت آخر مكالمة بسبب الخدمة؟
+_bad = {}                                                # نماذج استنفدت محاولاتها في هذا التشغيل
+print(f"🤖 مزود الذكاء الاصطناعي: {'Gemini' if USE_GEMINI else 'OpenAI'} / {', '.join(MODELS)}")
 TELEGRAM = "@jihad_ai_2_bot"
 PLATFORM_URL = os.environ.get("PLATFORM_URL", "")
 PLATFORM_LINE = f" عبر الرابط {PLATFORM_URL}" if PLATFORM_URL else ""
@@ -42,6 +52,35 @@ def _parse_json(text):
     if start == -1 or end == -1:
         raise ValueError("لا يوجد JSON في الرد")
     return json.loads(text[start:end + 1])
+
+
+RETRY_CODES = (429, 500, 502, 503, 504)
+
+
+def _chat(msgs, temperature):
+    """يستدعي النموذج مع إعادة المحاولة، وينتقل للنموذج التالي عند الازدحام أو نفاد الحصة."""
+    last = None
+    time.sleep(AI_GAP_SEC)
+    for model in MODELS:
+        if _bad.get(model, 0) >= 2:
+            continue
+        for wait in (0, 20):
+            if wait:
+                time.sleep(wait)
+            try:
+                res = _ai().chat.completions.create(
+                    model=model, messages=msgs, temperature=temperature, timeout=60)
+                return res.choices[0].message.content or ""
+            except Exception as e:
+                last = e
+                code = getattr(e, "status_code", None)
+                if code in RETRY_CODES or code is None:
+                    print(f"   ⏳ {model}: {code or type(e).__name__}")
+                    continue
+                print(f"   ❌ {model}: {code}")   # 400/401/404: لا فائدة من التكرار
+                break
+        _bad[model] = _bad.get(model, 0) + 1
+    raise last or RuntimeError("لا يوجد نموذج متاح")
 
 
 FIRST_SYSTEM = f"""
@@ -81,7 +120,9 @@ REPLY_SYSTEM = f"""
 
 
 def generate_first_message(business, issues):
-    """يعيد {"subject","body"} أو None."""
+    """يعيد {"subject","body"} أو None. عند فشل الخدمة يضبط LAST_ERROR=True."""
+    global LAST_ERROR
+    LAST_ERROR = False
     if not issues:
         return None
     payload = {
@@ -92,20 +133,20 @@ def generate_first_message(business, issues):
     }
     for _ in range(2):
         try:
-            res = _ai().chat.completions.create(
-                model=MODEL, temperature=0.7,
-                messages=[
-                    {"role": "system", "content": FIRST_SYSTEM},
-                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-                ],
-                timeout=60,
-            )
-            data = _parse_json(res.choices[0].message.content)
+            text = _chat([
+                {"role": "system", "content": FIRST_SYSTEM},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ], 0.7)
+        except Exception as e:
+            print(f"فشل توليد الرسالة: {type(e).__name__}")
+            LAST_ERROR = True
+            return None
+        try:
+            data = _parse_json(text)
             subject = str(data.get("subject", "")).strip().replace("**", "")
             body = str(data.get("body", "")).strip().replace("**", "")
-        except Exception as e:
-            print(f"فشل توليد الرسالة: {e}")
-            continue
+        except Exception:
+            continue   # صيغة غير مفهومة: نعيد المحاولة مرة واحدة
         if subject and body and "جهاد AI" in body and "AgentScan" in body:
             if "إيقاف" not in body:
                 body += UNSUBSCRIBE
@@ -121,6 +162,4 @@ def generate_reply(info):
     for h in info["history"][-8:]:
         messages.append({"role": "assistant" if h["from"] == "agent" else "user",
                          "content": h["text"]})
-    res = _ai().chat.completions.create(
-        model=MODEL, messages=messages, temperature=0.6, timeout=60)
-    return res.choices[0].message.content.strip()
+    return _chat(messages, 0.6).strip()
